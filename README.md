@@ -10,6 +10,8 @@ What:
 - Server-side search over artists, albums and tracks, with some fuzziness.
 - Instant mix: Jellyfin's own "more like this" queued behind the current track.
 - Queue that survives a restart, with add-to-queue and play-next features.
+- Playlists on the server: browse and play them, add anything to one, remove from one,
+  create a new one from whatever you right-clicked, delete one you own.
 - Gapless transitions, seeking, and a local track cache.
 - Generated cover panel for tracks that have no art.
 - X11 (native XEmbed tray) and Wayland (SNI, `gtk4-layer-shell`) support.
@@ -18,8 +20,9 @@ What:
 What NOT:
 
 - Volume control (the system mixer owns volume)
-- Playlists
-- Library management
+- Reordering anything, playlists included
+- Renaming playlists
+- Library management otherwise
 - Any backend other than Jellyfin
 
 Further reading: **[DESIGN.md](DESIGN.md)** for how it behaves and why,
@@ -86,6 +89,7 @@ On list pages (library, artist, album, queue):
 | `→` | Activate the focused row, same as `Enter` |
 | `←` | Back |
 | `Shift`+`Enter` | The row's first menu entry: **Add to queue**, or **Remove from queue** on the queue page |
+| right click | The row's menu: **Add to queue**, **Play next**, **Add to playlist**; plus **Remove from playlist** on a playlist page, or **Remove from queue** then **Add to playlist** on the queue |
 | any text | Opens the filter bar and types into it; the arrows then move the caret |
 
 List pages also scroll by dragging, with a flick glide on release.

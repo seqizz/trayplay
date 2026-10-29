@@ -94,6 +94,10 @@ enum Query {
     RecentAlbums,
     MostPlayed,
     RecentlyPlayed,
+    /// The user's playlists. Keyed on nothing, like `Artists`: there is one
+    /// such list per session.
+    Playlists,
+    PlaylistTracks(String),
 }
 
 /// Most distinct queries kept at once.
@@ -144,9 +148,24 @@ impl QueryCache {
         }
         entries.insert(query, (Instant::now(), items.to_vec()));
     }
+
+    /// Drops an entry so the next ask goes back to the server.
+    ///
+    /// Playlists are the only thing in the library trayplay can change, and
+    /// every other query here is answering a question whose answer this side
+    /// cannot affect. Without this, adding a track would leave the playlist
+    /// looking untouched for the rest of the TTL - the one case where a cache
+    /// hit is simply wrong rather than merely stale.
+    fn forget(&self, query: &Query) {
+        self.entries.borrow_mut().remove(query);
+    }
 }
 
 /// Library queries for the UI, with results delivered on the GTK thread.
+///
+/// Reads mostly; the playlist edits are the exception, and they live here
+/// rather than in a second type because they need the same client, the same
+/// runtime hop and the same cache to invalidate.
 #[derive(Clone)]
 pub struct Browser {
     rt: tokio::runtime::Handle,
@@ -296,6 +315,115 @@ impl Browser {
         self.cached(Query::ArtistTracks(id.clone()), cb, |client| async move {
             client.artist_tracks(&id).await
         });
+    }
+
+    /// The user's playlists, for the Library page's fourth destination.
+    pub fn playlists(&self, cb: impl FnOnce(Result<Vec<Item>>) + 'static) {
+        self.cached(Query::Playlists, cb, |client| async move {
+            client.playlists().await
+        });
+    }
+
+    /// One playlist's entries, in playlist order.
+    pub fn playlist_tracks(&self, playlist_id: &str, cb: impl FnOnce(Result<Vec<Item>>) + 'static) {
+        let id = playlist_id.to_string();
+        self.cached(Query::PlaylistTracks(id.clone()), cb, |client| async move {
+            client.playlist_tracks(&id).await
+        });
+    }
+
+    /// Appends tracks to a playlist.
+    ///
+    /// The callback reports what the server said and nothing more: an edit
+    /// changes nothing on screen by itself, so the caller is the one that has
+    /// to say it worked. Both the playlist and the list of playlists are
+    /// forgotten on success - the latter because its rows carry a track count.
+    pub fn add_to_playlist(
+        &self,
+        playlist_id: &str,
+        item_ids: Vec<String>,
+        cb: impl FnOnce(Result<()>) + 'static,
+    ) {
+        let id = playlist_id.to_string();
+        let touched = Query::PlaylistTracks(id.clone());
+        let client = self.client.clone();
+        let cache = self.cache.clone();
+        on_runtime(
+            &self.rt,
+            async move { client.add_to_playlist(&id, &item_ids).await },
+            move |result| {
+                if result.is_ok() {
+                    cache.forget(&touched);
+                    cache.forget(&Query::Playlists);
+                }
+                cb(result);
+            },
+        );
+    }
+
+    /// Drops entries from a playlist. `entry_ids` are `PlaylistItemId`s, not
+    /// item ids - see `Item::playlist_item_id`.
+    pub fn remove_from_playlist(
+        &self,
+        playlist_id: &str,
+        entry_ids: Vec<String>,
+        cb: impl FnOnce(Result<()>) + 'static,
+    ) {
+        let id = playlist_id.to_string();
+        let touched = Query::PlaylistTracks(id.clone());
+        let client = self.client.clone();
+        let cache = self.cache.clone();
+        on_runtime(
+            &self.rt,
+            async move { client.remove_from_playlist(&id, &entry_ids).await },
+            move |result| {
+                if result.is_ok() {
+                    cache.forget(&touched);
+                    cache.forget(&Query::Playlists);
+                }
+                cb(result);
+            },
+        );
+    }
+
+    /// Deletes a playlist outright.
+    pub fn delete_playlist(&self, playlist_id: &str, cb: impl FnOnce(Result<()>) + 'static) {
+        let id = playlist_id.to_string();
+        let touched = Query::PlaylistTracks(id.clone());
+        let client = self.client.clone();
+        let cache = self.cache.clone();
+        on_runtime(
+            &self.rt,
+            async move { client.delete_item(&id).await },
+            move |result| {
+                if result.is_ok() {
+                    cache.forget(&touched);
+                    cache.forget(&Query::Playlists);
+                }
+                cb(result);
+            },
+        );
+    }
+
+    /// Creates a playlist holding `item_ids`; the callback gets its new id.
+    pub fn create_playlist(
+        &self,
+        name: String,
+        item_ids: Vec<String>,
+        cb: impl FnOnce(Result<String>) + 'static,
+    ) {
+        let client = self.client.clone();
+        let cache = self.cache.clone();
+        on_runtime(
+            &self.rt,
+            async move { client.create_playlist(&name, &item_ids).await },
+            move |result| {
+                if result.is_ok() {
+                    cache.forget(&Query::Playlists);
+                }
+                cb(result);
+            },
+        );
     }
 
     /// Fetches cover art. Bytes rather than a texture because the conversion

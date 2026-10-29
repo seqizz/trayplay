@@ -86,6 +86,51 @@ are tracks, because play counts only exist per track. Both play-history lists ar
 from playback reports, so they are legitimately empty on a server that has never been
 sent one.
 
+### Playlists
+
+A fourth row on the Library page, below the ranked three, leading to your playlists on
+the server. They are the one part of the library trayplay can change, and the only part
+it has to: a playlist is the user's own list, and a player that can show one but not add
+to it is asking you to go and find the web UI.
+
+There is no local copy and no sync in the background. A playlist is read when you open
+it and written when you change it, like every other page here. The short-lived query
+cache is dropped for a playlist the moment something is added to or removed from it,
+because that is the one case where serving the answer from a few seconds ago would be
+simply wrong rather than merely stale.
+
+Adding works from any row anywhere, the queue page included: right-click an artist, an
+album, a track or a search hit and "Add to playlist" resolves that row to its tracks (an
+album row means its album, an artist row their whole catalogue, the same meaning "Add to
+queue" already has) and asks which playlist. On the queue it is the second entry rather
+than the first, because Shift+Enter there has always meant "remove this" and a playlist
+is not a reason to change that. "New playlist" on that page creates one holding exactly those
+tracks, in one request, so a failure cannot leave an empty playlist behind.
+
+**That menu entry is the only one in the app that navigates**, which the others
+deliberately never do. Picking a destination needs a list of destinations, and there are
+no dialogs anywhere in trayplay, so the picker is a page like everything else: the back
+button and Escape already mean "never mind".
+
+Removal is the last entry on a playlist page's row menu, never the first, because the
+first entry is what Shift+Enter runs on a focused row. The row goes as soon as the server
+agrees, and the entry is addressed by the id of that *entry* rather than by its position
+or by the track it points at, since a playlist may hold the same track twice.
+
+Deleting a playlist is on its row's menu, last, and is the only action in trayplay that
+asks before it acts: it destroys something on the server with no undo. The confirmation
+is a page rather than a dialog, so the back button and Escape already mean "never mind".
+The entry only goes through when the server says this account may delete that playlist,
+so it cannot be a button that fails with a permissions error. The tracks themselves are
+untouched; a playlist is a list, not a container.
+
+What is deliberately missing: no reordering (same reasoning as the queue) and no
+renaming.
+
+A playlist page's header "Play" plays it in listing order, which for a hand-made list is
+usually the point. A track row still does what a track row does everywhere else: plays
+itself with the rest of the page shuffled behind it.
+
 ## Playing
 
 ### Instant mix

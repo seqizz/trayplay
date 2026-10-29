@@ -31,6 +31,17 @@ pub enum Command {
         #[arg(long, default_value_t = 20)]
         limit: u32,
     },
+    /// Print the user's playlists, or one playlist's entries with --id
+    ///
+    /// Temporary: the playlist endpoints were written from Jellyfin's docs, and
+    /// this is what confirms them against a real server (including that
+    /// PlaylistItemId comes back at all, which removal depends on). Remove once
+    /// the UI exercises the same calls.
+    DumpPlaylists {
+        /// Playlist id; prints its entries instead of the list of playlists
+        #[arg(long)]
+        id: Option<String>,
+    },
 }
 
 /// Runs a CLI subcommand on the given runtime. Returns Ok(()) when handled.
@@ -43,7 +54,17 @@ pub fn run(cmd: Command, cfg: &Config, rt: &tokio::runtime::Runtime) -> Result<(
             Ok(())
         }
         Command::DumpRandom { limit } => dump_random(rt, limit),
+        Command::DumpPlaylists { id } => dump_playlists(rt, id),
     }
+}
+
+/// Client built from the stored token, which is what every read-only dump
+/// subcommand needs and nothing else.
+fn stored_client() -> Result<Client> {
+    let creds = FileStore::new()?
+        .load()?
+        .context("no stored credentials, run `trayplay login` first")?;
+    Client::authenticated(creds)
 }
 
 fn login(
@@ -75,10 +96,7 @@ fn login(
 }
 
 fn dump_random(rt: &tokio::runtime::Runtime, limit: u32) -> Result<()> {
-    let creds = FileStore::new()?
-        .load()?
-        .context("no stored credentials, run `trayplay login` first")?;
-    let client = Client::authenticated(creds)?;
+    let client = stored_client()?;
 
     let tracks = rt.block_on(client.random_tracks(limit))?;
     println!("{} tracks", tracks.len());
@@ -92,6 +110,49 @@ fn dump_random(rt: &tokio::runtime::Runtime, limit: u32) -> Result<()> {
             t.display_artist(),
             t.name,
             t.album.as_deref().unwrap_or("-"),
+        );
+    }
+    Ok(())
+}
+
+fn dump_playlists(rt: &tokio::runtime::Runtime, id: Option<String>) -> Result<()> {
+    let client = stored_client()?;
+
+    let Some(id) = id else {
+        let playlists = rt.block_on(client.playlists())?;
+        println!("{} playlists", playlists.len());
+        for p in &playlists {
+            // Three states, and the difference between the last two is the
+            // point: "no" is the server refusing, "not reported" is the query
+            // having failed to ask for the field at all.
+            let can_delete = match p.can_delete {
+                Some(true) => "yes",
+                Some(false) => "no",
+                None => "not reported",
+            };
+            println!(
+                "{}  {:>4} entries  {}  [media_type={} can_delete={}]",
+                p.id,
+                p.child_count.unwrap_or(-1),
+                p.name,
+                p.media_type.as_deref().unwrap_or("-"),
+                can_delete,
+            );
+        }
+        return Ok(());
+    };
+
+    let tracks = rt.block_on(client.playlist_tracks(&id))?;
+    println!("{} entries", tracks.len());
+    for t in &tracks {
+        // The entry id first: it is the whole reason this subcommand exists,
+        // and an empty column means removal cannot work as designed.
+        println!(
+            "entry={}  item={}  {} - {}",
+            t.playlist_item_id.as_deref().unwrap_or("MISSING"),
+            t.id,
+            t.display_artists(),
+            t.name,
         );
     }
     Ok(())

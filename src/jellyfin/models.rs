@@ -102,6 +102,35 @@ pub struct Item {
     #[serde(default)]
     pub artist_items: Vec<NameId>,
 
+    /// Jellyfin's MediaType ("Audio", "Video"). Only read for playlists, which
+    /// are the one item type trayplay asks for that a mixed library also holds
+    /// a video flavour of.
+    #[serde(default)]
+    pub media_type: Option<String>,
+    /// How many entries a container holds. Requested with `fields=ChildCount`
+    /// and set only for playlists, whose rows say their length instead of an
+    /// artist.
+    #[serde(default)]
+    pub child_count: Option<i32>,
+    /// Whether this account may delete the item, as the server sees it.
+    ///
+    /// Computed per request from the user's permissions, but still an
+    /// `ItemFields` option: a query that does not ask for `CanDelete` gets no
+    /// answer rather than a default, and `None` here is read as "no". So the
+    /// query that feeds a delete control has to request it - see
+    /// `Client::playlists`.
+    #[serde(default)]
+    pub can_delete: Option<bool>,
+    /// Identifies one *entry* in a playlist, as opposed to the item that entry
+    /// points at.
+    ///
+    /// The two differ because a playlist may hold the same track twice: two
+    /// entries, one item id. Removing from a playlist therefore keys on this,
+    /// and only `/Playlists/{id}/Items` returns it - an item fetched any other
+    /// way has `None` here.
+    #[serde(default)]
+    pub playlist_item_id: Option<String>,
+
     #[serde(default)]
     pub run_time_ticks: Option<i64>,
     /// Track number within a disc.
@@ -119,6 +148,14 @@ pub struct Item {
     /// Set on tracks whose own album carries the cover art.
     #[serde(default)]
     pub album_primary_image_tag: Option<String>,
+}
+
+/// Reply of `POST /Playlists`, which answers with the new playlist's id and
+/// nothing else worth reading.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct PlaylistCreated {
+    pub id: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

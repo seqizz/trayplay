@@ -129,6 +129,15 @@ pub struct LiveList {
 }
 
 impl LiveList {
+    /// A handle that does not own the page's widgets - see [`WeakLiveList`].
+    pub fn downgrade(&self) -> WeakLiveList {
+        WeakLiveList {
+            list: self.list.downgrade(),
+            names: Rc::downgrade(&self.names),
+            title: self.title.downgrade(),
+        }
+    }
+
     /// Updates the existing rows' subtitles, leaving the rows themselves alone.
     ///
     /// The queue's common case: a track advanced, so only the "Now playing"
@@ -175,6 +184,33 @@ impl LiveList {
         // After the borrow is released: invalidate_filter runs the filter func,
         // which reads the same RefCell.
         self.list.invalidate_filter();
+    }
+}
+
+/// A `LiveList` that does not keep its widgets alive.
+///
+/// The playlist page needs one and the queue page does not, and the difference
+/// is who holds the handle. The queue's lives in a spawned task alongside a weak
+/// page reference, outside the widget tree. The playlist page's row menu is what
+/// re-renders the rows, so the handle is reached *through* the section list,
+/// which `wire_arrow_keys` hangs off the page, which owns the `ListBox` the
+/// handle points back at. A strong handle there is a cycle: the page is popped,
+/// GTK drops its reference, and the whole widget tree stays alive anyway, with
+/// its key controllers and gestures still attached.
+pub struct WeakLiveList {
+    list: glib::WeakRef<gtk::ListBox>,
+    names: std::rc::Weak<RefCell<Vec<String>>>,
+    title: glib::WeakRef<adw::WindowTitle>,
+}
+
+impl WeakLiveList {
+    /// None once the page has gone, which is the point.
+    pub fn upgrade(&self) -> Option<LiveList> {
+        Some(LiveList {
+            list: self.list.upgrade()?,
+            names: self.names.upgrade()?,
+            title: self.title.upgrade()?,
+        })
     }
 }
 
@@ -267,6 +303,35 @@ impl ListPage {
         header_action: HeaderAction,
     ) {
         Self::fill_inner(page, title, kind, sections, header_action, None);
+    }
+
+    /// Fills a pending page with one section whose rows can be replaced later.
+    ///
+    /// `build_live` for a page that was pushed before its query landed. A
+    /// playlist page needs both halves: it arrives through the usual
+    /// pending-then-fill path like every other browse page, *and* it is a view
+    /// of something that changes underneath it, because removing an entry has
+    /// to take the row with it.
+    pub fn fill_live(
+        page: &adw::NavigationPage,
+        title: &str,
+        kind: &str,
+        section: Section,
+        header_action: HeaderAction,
+    ) -> LiveList {
+        let (sections, title_widget) =
+            Self::fill_inner(page, title, kind, vec![section], header_action, None);
+        // One section in, one section out, so the indexed access is sound.
+        let (list, names) = {
+            let sections = sections.borrow();
+            let ui = &sections[0];
+            (ui.list.clone(), ui.names.clone())
+        };
+        LiveList {
+            list,
+            names,
+            title: title_widget,
+        }
     }
 
     /// The section handles and the header's title widget come back so
@@ -480,6 +545,150 @@ impl ListPage {
 
     /// Subtitle for an album row: release-ish context is not fetched, so the
     /// album artist is the useful line.
+    /// A page asking for one line of text, with a button to confirm it.
+    ///
+    /// The only non-list page in the browse stack. Naming a new playlist needs
+    /// an answer from the user, and this app has no dialogs anywhere: a pushed
+    /// page is how every other choice is made, and the back button and Escape
+    /// already mean "never mind". The caller pops it from `on_submit`.
+    ///
+    /// Submitting is deliberately one-shot - the button goes insensitive and the
+    /// closure is fenced - because it creates something on the server and the
+    /// page stays up for the round trip that follows.
+    pub fn entry_page(
+        title: &str,
+        kind: &str,
+        placeholder: &str,
+        confirm: &str,
+        on_submit: impl Fn(String) + 'static,
+    ) -> adw::NavigationPage {
+        let page = blank_page(title);
+
+        let entry = adw::EntryRow::builder().title(placeholder).build();
+        entry.set_widget_name("trayplay-text-entry");
+
+        let group = adw::PreferencesGroup::new();
+        group.add(&entry);
+
+        let button = gtk::Button::with_label(confirm);
+        button.add_css_class("suggested-action");
+        button.set_halign(gtk::Align::End);
+        // Nothing to create until something has been typed.
+        button.set_sensitive(false);
+
+        let body = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(12)
+            .build();
+        body.add_css_class("trayplay-body");
+        body.append(&group);
+        body.append(&button);
+
+        entry.connect_changed({
+            let button = button.clone();
+            move |entry| button.set_sensitive(!entry.text().trim().is_empty())
+        });
+
+        let submit = {
+            let entry = entry.clone();
+            let button = button.clone();
+            let submitted = Cell::new(false);
+            move || {
+                let name = entry.text().trim().to_string();
+                if name.is_empty() || submitted.replace(true) {
+                    return;
+                }
+                button.set_sensitive(false);
+                on_submit(name);
+            }
+        };
+        let submit = Rc::new(submit);
+
+        button.connect_clicked({
+            let submit = submit.clone();
+            move |_| submit()
+        });
+        // Enter in the field means the same as the button.
+        entry.connect_entry_activated(move |_| submit());
+
+        let toolbar = adw::ToolbarView::new();
+        toolbar.add_top_bar(&page_header(title, kind, None).0);
+        toolbar.set_content(Some(&body));
+        page.set_child(Some(&toolbar));
+
+        // A grab at construction does not stick - nothing is realised yet.
+        page.connect_shown(move |_| {
+            entry.grab_focus();
+        });
+
+        page
+    }
+
+    /// A page that states what is about to happen and offers one button.
+    ///
+    /// The second non-list page, and the only confirmation anywhere in trayplay.
+    /// Deleting a playlist is the one thing here that destroys something on the
+    /// server with no undo, which is what earns it; a dialog would have been the
+    /// usual answer, but a pushed page keeps the no-dialog rule and already has
+    /// Escape and the back button meaning "never mind".
+    ///
+    /// One-shot like [`ListPage::entry_page`], since the page stays up for the
+    /// round trip the caller starts.
+    pub fn confirm_page(
+        title: &str,
+        kind: &str,
+        heading: &str,
+        body: &str,
+        confirm: &str,
+        on_confirm: impl Fn() + 'static,
+    ) -> adw::NavigationPage {
+        let page = blank_page(title);
+
+        let name = gtk::Label::builder()
+            .label(heading)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .xalign(0.0)
+            .build();
+        name.add_css_class("title-2");
+
+        let detail = gtk::Label::builder()
+            .label(body)
+            .wrap(true)
+            .xalign(0.0)
+            .build();
+        detail.add_css_class("dim-label");
+
+        let button = gtk::Button::with_label(confirm);
+        button.add_css_class("destructive-action");
+        button.set_halign(gtk::Align::End);
+
+        let body_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(12)
+            .build();
+        body_box.add_css_class("trayplay-body");
+        body_box.append(&name);
+        body_box.append(&detail);
+        body_box.append(&button);
+
+        let confirmed = Cell::new(false);
+        button.connect_clicked(move |button| {
+            if confirmed.replace(true) {
+                return;
+            }
+            button.set_sensitive(false);
+            on_confirm();
+        });
+
+        let toolbar = adw::ToolbarView::new();
+        toolbar.add_top_bar(&page_header(title, kind, None).0);
+        toolbar.set_content(Some(&body_box));
+        page.set_child(Some(&toolbar));
+
+        page
+    }
+
     pub fn album_subtitle(item: &Item) -> Option<String> {
         item.album_artist.clone()
     }

@@ -249,16 +249,53 @@ impl Client {
             .await
             .with_context(|| format!("GET {url}"))?;
 
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            // Typed, not a bare message: the player checks for this error to
-            // know the session has to be recreated. The human-readable part
-            // stays for CLI callers of this method.
-            return Err(anyhow::Error::new(Unauthorized)
-                .context("token rejected by server, run `trayplay login` again"));
-        }
-        let resp = resp
-            .error_for_status()
-            .with_context(|| format!("GET {url}"))?;
+        let resp = check_auth(resp, &format!("GET {url}"))?;
+        resp.json().await.with_context(|| format!("parsing {url}"))
+    }
+
+    /// A write with query parameters and no reply worth reading.
+    ///
+    /// Deliberately not `post_json`: that one's 401 stays untyped because
+    /// playback reports are telemetry and nothing acts on their failure. A
+    /// playlist edit refused for a dead session has to surface as `Unauthorized`
+    /// so the UI shows the sign-in form instead of one toast per attempt.
+    async fn write_empty(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> Result<()> {
+        let url = format!("{}{}", self.base, path);
+        let what = format!("{method} {url}");
+        let resp = self
+            .http
+            .request(method, &url)
+            .header("Authorization", self.auth_header())
+            .query(query)
+            .send()
+            .await
+            .with_context(|| what.clone())?;
+        check_auth(resp, &what)?;
+        Ok(())
+    }
+
+    /// A POST with a JSON body whose reply is read back.
+    async fn write_json<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: serde_json::Value,
+    ) -> Result<T> {
+        let url = format!("{}{}", self.base, path);
+        let resp = self
+            .http
+            .post(&url)
+            .header("Authorization", self.auth_header())
+            .json(&body)
+            .send()
+            .await
+            .with_context(|| format!("POST {url}"))?;
+
+        let resp = check_auth(resp, &format!("POST {url}"))?;
         resp.json().await.with_context(|| format!("parsing {url}"))
     }
 
@@ -454,6 +491,123 @@ impl Client {
             )
             .await?;
         Ok(resp.items)
+    }
+
+    /// The user's playlists, by name.
+    ///
+    /// Filtered to audio: a library with films in it has video playlists too,
+    /// and `includeItemTypes=Playlist` returns both. A playlist whose MediaType
+    /// the server leaves unset is kept rather than dropped - an older server not
+    /// reporting it must not hide every playlist there is.
+    pub async fn playlists(&self) -> Result<Vec<Item>> {
+        let resp: ItemsResponse = self
+            .get_json(
+                "/Items",
+                &[
+                    ("userId", self.user_id()?.to_string()),
+                    ("includeItemTypes", "Playlist".into()),
+                    ("recursive", "true".into()),
+                    ("sortBy", "SortName".into()),
+                    // ChildCount is what a playlist row says instead of an
+                    // artist. CanDelete has to be asked for too: it is computed
+                    // per request from this account's permissions, but it is
+                    // still an `ItemFields` option and is simply absent without
+                    // it - which the delete entry reads as "not allowed".
+                    ("fields", "ChildCount,CanDelete".into()),
+                    ("enableTotalRecordCount", "false".into()),
+                ],
+            )
+            .await?;
+        Ok(resp
+            .items
+            .into_iter()
+            .filter(|item| item.media_type.as_deref().is_none_or(|kind| kind == "Audio"))
+            .collect())
+    }
+
+    /// One playlist's entries, in playlist order.
+    ///
+    /// This is the only query that answers with `PlaylistItemId` set, which is
+    /// what removing an entry keys on - see `Item::playlist_item_id`. Anything
+    /// fetched elsewhere and matched by item id would remove the wrong entry
+    /// when a playlist holds the same track twice.
+    pub async fn playlist_tracks(&self, playlist_id: &str) -> Result<Vec<Item>> {
+        let resp: ItemsResponse = self
+            .get_json(
+                &format!("/Playlists/{playlist_id}/Items"),
+                &[
+                    ("userId", self.user_id()?.to_string()),
+                    ("fields", "Container,ArtistItems".into()),
+                    ("enableTotalRecordCount", "false".into()),
+                ],
+            )
+            .await?;
+        Ok(resp.items)
+    }
+
+    /// Creates a playlist holding `item_ids`, and returns its id.
+    ///
+    /// One call rather than create-then-add: the tracks are always known by the
+    /// time a name has been typed, and a failed second request would otherwise
+    /// leave an empty playlist behind.
+    pub async fn create_playlist(&self, name: &str, item_ids: &[String]) -> Result<String> {
+        let created: models::PlaylistCreated = self
+            .write_json(
+                "/Playlists",
+                json!({
+                    "Name": name,
+                    "Ids": item_ids,
+                    "UserId": self.user_id()?,
+                    "MediaType": "Audio",
+                }),
+            )
+            .await?;
+        Ok(created.id)
+    }
+
+    /// Appends tracks to a playlist, by item id.
+    pub async fn add_to_playlist(&self, playlist_id: &str, item_ids: &[String]) -> Result<()> {
+        self.write_empty(
+            reqwest::Method::POST,
+            &format!("/Playlists/{playlist_id}/Items"),
+            &[
+                ("ids", item_ids.join(",")),
+                ("userId", self.user_id()?.to_string()),
+            ],
+        )
+        .await
+    }
+
+    /// Drops entries from a playlist.
+    ///
+    /// `entry_ids` are `PlaylistItemId`s, not item ids: an entry is what is
+    /// being removed, and the same track can hold several of them.
+    pub async fn remove_from_playlist(
+        &self,
+        playlist_id: &str,
+        entry_ids: &[String],
+    ) -> Result<()> {
+        self.write_empty(
+            reqwest::Method::DELETE,
+            &format!("/Playlists/{playlist_id}/Items"),
+            &[("entryIds", entry_ids.join(","))],
+        )
+        .await
+    }
+
+    /// Deletes an item outright. Only playlists are deleted from here.
+    ///
+    /// `/Items/{id}` is the generic delete because Jellyfin has no
+    /// playlist-specific one. The server answers 403 when the account lacks the
+    /// permission, which is what `Item::can_delete` reports ahead of time so the
+    /// menu entry is never offered for something that would be refused.
+    pub async fn delete_item(&self, item_id: &str) -> Result<()> {
+        self.write_empty(
+            reqwest::Method::DELETE,
+            &format!("/Items/{item_id}"),
+            &[],
+        )
+        .await
     }
 
     /// Albums newest first, for the Library page's top section.
@@ -652,6 +806,20 @@ impl Client {
             urlencoding::encode(tag)
         )
     }
+}
+
+/// Rejects a failed response, mapping 401 onto the typed `Unauthorized`.
+///
+/// Typed, not a bare message: the player checks for this error to know the
+/// session has to be recreated, and the UI answers it with the sign-in form
+/// rather than a toast per attempt. The human-readable part stays for CLI
+/// callers. `what` is the request in "GET {url}" form, for the error context.
+fn check_auth(resp: reqwest::Response, what: &str) -> Result<reqwest::Response> {
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(anyhow::Error::new(Unauthorized)
+            .context("token rejected by server, run `trayplay login` again"));
+    }
+    resp.error_for_status().with_context(|| what.to_string())
 }
 
 /// Orders `search`'s two result sets into one list: artists, then albums, then

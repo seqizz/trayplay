@@ -16,7 +16,7 @@ use crate::player::{Command, Event, PlayerHandle};
 use crate::tray::{TrayBackend, UiRequest};
 use crate::{maybe_start_tray_updater, start_session};
 
-use super::browse::{ListPage, RowAction, Section};
+use super::browse::{ListPage, RowAction, Section, WeakLiveList};
 use super::login;
 use super::nowplaying::{Navigate, NowPlaying};
 use super::AppState;
@@ -503,7 +503,12 @@ fn build_now_playing(
     let view_for_settings = view.clone();
 
     let now_playing = NowPlaying::new(session, move |target| {
+        // Logged before anything can go wrong with it, so a dead button and a
+        // refused push are distinguishable in a log.
+        // Not named `target`: that is tracing's own macro keyword.
+        tracing::debug!(to = ?target, menu_open = super::menu_is_open(), "navigate");
         let Some(nav) = nav_weak.upgrade() else {
+            tracing::warn!("navigate with no navigation view");
             return;
         };
         match target {
@@ -688,12 +693,18 @@ fn dismiss_pending(nav: &adw::NavigationView, page: &adw::NavigationPage) {
 /// the page knows what its own rows are, which is why each builds its own.
 type Resolve = Rc<dyn Fn(usize, Box<dyn FnOnce(Vec<Item>)>)>;
 
-/// The two enqueue entries every library row gets.
+/// The three entries every library row gets.
 ///
 /// "Add to queue" is first because the first entry is also what Shift+Enter runs
-/// (see `wire_arrow_keys`). Neither plays anything now: they append to the end of
-/// the queue, or insert directly after the current track.
-fn enqueue_actions(player: &PlayerHandle, resolve: Resolve) -> Vec<RowAction> {
+/// (see `wire_arrow_keys`). None of them plays anything now: the first two append
+/// to the end of the queue or insert directly after the current track, and the
+/// third opens the playlist picker.
+///
+/// "Add to playlist" is the one menu entry in the app that navigates, which is a
+/// deliberate exception to the rule the others keep: picking a destination needs
+/// a list of them, and there are no dialogs here to put one in.
+fn row_actions(nav: &adw::NavigationView, session: &Session, resolve: Resolve) -> Vec<RowAction> {
+    let player = &session.player;
     let last = {
         let player = player.clone();
         let resolve = resolve.clone();
@@ -713,6 +724,7 @@ fn enqueue_actions(player: &PlayerHandle, resolve: Resolve) -> Vec<RowAction> {
     };
     let next = {
         let player = player.clone();
+        let resolve = resolve.clone();
         RowAction::new("Play next", move |index| {
             let player = player.clone();
             resolve(
@@ -727,7 +739,29 @@ fn enqueue_actions(player: &PlayerHandle, resolve: Resolve) -> Vec<RowAction> {
             );
         })
     };
-    vec![last, next]
+    let add = {
+        let nav_weak = nav.downgrade();
+        let session = session.clone();
+        RowAction::new("Add to playlist", move |index| {
+            let nav_weak = nav_weak.clone();
+            let session = session.clone();
+            resolve(
+                index,
+                Box::new(move |items| {
+                    // Same reasoning as `send_enqueue`: a server that returned
+                    // no tracks looks exactly like a dead menu entry otherwise.
+                    if items.is_empty() {
+                        tracing::warn!("nothing to add: the server returned no tracks");
+                        toast_info("Nothing to add".to_string());
+                        return;
+                    }
+                    let Some(nav) = nav_weak.upgrade() else { return };
+                    push_playlist_picker(&nav, &session, items);
+                }),
+            );
+        })
+    };
+    vec![last, next, add]
 }
 
 /// Sends an enqueue command unless it would be empty. False means nothing was
@@ -840,9 +874,6 @@ enum Ranked {
 }
 
 impl Ranked {
-    /// In the order they appear on the Library page.
-    const ALL: [Self; 3] = [Self::RecentAlbums, Self::MostPlayed, Self::RecentlyPlayed];
-
     fn title(self) -> &'static str {
         match self {
             Self::RecentAlbums => "Recently added",
@@ -870,8 +901,48 @@ impl Ranked {
     }
 }
 
+/// A row on the Library page that stands for a destination rather than for
+/// something in the library.
+///
+/// `Ranked` is wrapped rather than extended because playlists are not ranked by
+/// anything: they are the user's own lists, in name order, and the three
+/// server-ranked pages share a shape (one query, one list, one `Browser`
+/// method) that a playlist page does not.
+#[derive(Debug, Clone, Copy)]
+enum Destination {
+    Ranked(Ranked),
+    Playlists,
+}
+
+impl Destination {
+    /// In the order they appear on the Library page. Playlists last, after the
+    /// three the server builds.
+    const ALL: [Self; 4] = [
+        Self::Ranked(Ranked::RecentAlbums),
+        Self::Ranked(Ranked::MostPlayed),
+        Self::Ranked(Ranked::RecentlyPlayed),
+        Self::Playlists,
+    ];
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Ranked(ranked) => ranked.title(),
+            Self::Playlists => "Playlists",
+        }
+    }
+
+    /// The link row's subtitle: the one thing about a destination that its name
+    /// does not already say.
+    fn blurb(self) -> &'static str {
+        match self {
+            Self::Ranked(ranked) => ranked.ordering(),
+            Self::Playlists => "Yours on the server",
+        }
+    }
+}
+
 /// The Library page as it stands with nothing typed into its filter box: the
-/// three ranked destinations as one row each, then the artist list.
+/// destination rows, then the artist list.
 ///
 /// One row rather than the section itself (operator's call, 2026-08-28): twenty
 /// rows apiece pushed the artist list three screens down, and a destination can
@@ -886,19 +957,19 @@ fn library_sections(
     session: &Session,
 ) -> Vec<Section> {
     vec![
-        ranked_section(nav, session),
+        destination_section(nav, session),
         // The link rows above are self-describing and sit directly under the page
         // header, so only this one needs saying.
         artist_section(artists, nav, session).with_heading("Artists"),
     ]
 }
 
-/// The three link rows. No menu: there is nothing behind them yet to enqueue,
-/// and resolving one would mean running its query for a right-click.
-fn ranked_section(nav: &adw::NavigationView, session: &Session) -> Section {
-    let items: Vec<Item> = Ranked::ALL
+/// The link rows. No menu: there is nothing behind them yet to enqueue, and
+/// resolving one would mean running its query for a right-click.
+fn destination_section(nav: &adw::NavigationView, session: &Session) -> Section {
+    let items: Vec<Item> = Destination::ALL
         .iter()
-        .map(|ranked| link_item(ranked.title()))
+        .map(|dest| link_item(dest.title()))
         .collect();
 
     let nav_weak = nav.downgrade();
@@ -906,17 +977,20 @@ fn ranked_section(nav: &adw::NavigationView, session: &Session) -> Section {
     Section::new(
         items,
         |item| {
-            Ranked::ALL
+            Destination::ALL
                 .iter()
-                .find(|ranked| ranked.title() == item.name)
-                .map(|ranked| ranked.ordering().to_string())
+                .find(|dest| dest.title() == item.name)
+                .map(|dest| dest.blurb().to_string())
         },
         move |index| {
             let Some(nav) = nav_weak.upgrade() else { return };
-            let Some(ranked) = Ranked::ALL.get(index) else {
+            let Some(dest) = Destination::ALL.get(index) else {
                 return;
             };
-            push_ranked(&nav, &session, *ranked);
+            match dest {
+                Destination::Ranked(ranked) => push_ranked(&nav, &session, *ranked),
+                Destination::Playlists => push_playlists(&nav, &session),
+            }
         },
     )
 }
@@ -936,6 +1010,10 @@ fn link_item(name: &str) -> Item {
         album_artist: None,
         artists: Vec::new(),
         artist_items: Vec::new(),
+        media_type: None,
+        child_count: None,
+        playlist_item_id: None,
+        can_delete: None,
         run_time_ticks: None,
         index_number: None,
         parent_index_number: None,
@@ -1014,11 +1092,554 @@ fn push_ranked(nav: &adw::NavigationView, session: &Session, ranked: Ranked) {
     }
 }
 
+/// The Playlists destination: the user's own lists, each into its tracks.
+fn push_playlists(nav: &adw::NavigationView, session: &Session) {
+    let page = ListPage::pending("Playlists", "Playlists");
+    nav.push(&page);
+
+    let nav_weak = nav.downgrade();
+    let page_weak = page.downgrade();
+    let session = session.clone();
+
+    session.browser.clone().playlists(move |result| {
+        let Some(nav) = nav_weak.upgrade() else { return };
+        let Some(page) = page_weak.upgrade() else { return };
+        let items = match result {
+            Ok(items) => items,
+            Err(err) => {
+                toast_error("Playlists", &err);
+                return dismiss_pending(&nav, &page);
+            }
+        };
+
+        // Live for the same reason the playlist page is: deleting one has to
+        // take its row with it, and re-entering the page is not an answer when
+        // the row is sitting right there saying otherwise.
+        let rows = Rc::new(RefCell::new(items.clone()));
+        let live: Rc<RefCell<Option<WeakLiveList>>> = Rc::new(RefCell::new(None));
+
+        let render: Rc<dyn Fn()> = {
+            let live = live.clone();
+            let rows = rows.clone();
+            let nav_weak = nav.downgrade();
+            let session = session.clone();
+            Rc::new(move || {
+                let Some(nav) = nav_weak.upgrade() else { return };
+                let Some(list) = live.borrow().as_ref().and_then(WeakLiveList::upgrade) else {
+                    return;
+                };
+                let current = rows.borrow().clone();
+                list.replace(
+                    current,
+                    playlist_subtitle,
+                    playlists_activate(&nav, &session, rows.clone()),
+                );
+            })
+        };
+
+        let menu = playlists_menu(&nav, &session, rows.clone(), render);
+        let section = Section::new(
+            items,
+            playlist_subtitle,
+            playlists_activate(&nav, &session, rows.clone()),
+        )
+        .with_menu(menu);
+
+        let filled = ListPage::fill_live(&page, "Playlists", "Playlists", section, None);
+        *live.borrow_mut() = Some(filled.downgrade());
+    });
+}
+
+/// A playlist row's subtitle: how many entries it holds. The only thing about a
+/// playlist that is not its name, and the list query carries it without having
+/// to fetch any contents.
+fn playlist_subtitle(item: &Item) -> Option<String> {
+    item.child_count.map(|count| tracks(count.max(0) as usize))
+}
+
+/// Opening a playlist, reading the row out of the shared list so a rebuilt row
+/// opens what it now stands for.
+fn playlists_activate(
+    nav: &adw::NavigationView,
+    session: &Session,
+    rows: Rc<RefCell<Vec<Item>>>,
+) -> impl Fn(usize) + 'static {
+    let nav_weak = nav.downgrade();
+    let session = session.clone();
+    move |index| {
+        let playlist = rows.borrow().get(index).cloned();
+        let Some(playlist) = playlist else { return };
+        let Some(nav) = nav_weak.upgrade() else { return };
+        push_playlist(&nav, &session, &playlist.id, &playlist.name);
+    }
+}
+
+/// A playlist row's menu: the usual three, plus deleting the playlist.
+///
+/// Delete is last, like "Remove from playlist" on the page below, so the
+/// keyboard's Shift+Enter cannot reach it.
+fn playlists_menu(
+    nav: &adw::NavigationView,
+    session: &Session,
+    rows: Rc<RefCell<Vec<Item>>>,
+    render: Rc<dyn Fn()>,
+) -> Vec<RowAction> {
+    let resolve: Resolve = {
+        let rows = rows.clone();
+        let session = session.clone();
+        Rc::new(
+            move |index: usize, done: Box<dyn FnOnce(Vec<Item>)>| {
+                let playlist = rows.borrow().get(index).cloned();
+                let Some(playlist) = playlist else { return };
+                let title = playlist.name.clone();
+                session
+                    .browser
+                    .clone()
+                    .playlist_tracks(&playlist.id, move |result| match result {
+                        Ok(tracks) => done(tracks),
+                        Err(err) => toast_error(&title, &err),
+                    });
+            },
+        )
+    };
+    let mut actions = row_actions(nav, session, resolve);
+
+    let nav_weak = nav.downgrade();
+    let session = session.clone();
+    actions.push(RowAction::new("Delete playlist", move |index| {
+        let playlist = rows.borrow().get(index).cloned();
+        let Some(playlist) = playlist else { return };
+        // The server decides, per request, from this account's permissions. A
+        // `None` is treated the same as a refusal: offering a delete that comes
+        // back 403 is worse than not offering one.
+        if playlist.can_delete != Some(true) {
+            toast_info(format!("{} cannot be deleted by this account", playlist.name));
+            return;
+        }
+        let Some(nav) = nav_weak.upgrade() else { return };
+        push_delete_playlist(&nav, &session, playlist, rows.clone(), render.clone());
+    }));
+    actions
+}
+
+/// Confirms deleting a playlist, then does it.
+///
+/// The only confirmation in the app - see `ListPage::confirm_page` for why this
+/// one earns it. The page pops before the request goes out, like the picker, so
+/// the answer is not a spinner; the row goes when the server agrees.
+fn push_delete_playlist(
+    nav: &adw::NavigationView,
+    session: &Session,
+    playlist: Item,
+    rows: Rc<RefCell<Vec<Item>>>,
+    render: Rc<dyn Fn()>,
+) {
+    let origin: Origin = nav.visible_page().map(|page| page.downgrade());
+    let nav_weak = nav.downgrade();
+    let session = session.clone();
+    let count = playlist.child_count.unwrap_or_default().max(0) as usize;
+    let id = playlist.id;
+    let name = playlist.name;
+    // The page's own copy, so the closure below can own the originals: an
+    // argument borrowed from something the next argument moves does not borrow
+    // check, and the two arguments are evaluated into the same call.
+    let heading = name.clone();
+
+    let page = ListPage::confirm_page(
+        "Delete playlist",
+        &tracks(count),
+        &heading,
+        "This cannot be undone. The tracks stay in the library.",
+        "Delete",
+        move || {
+            let Some(nav) = nav_weak.upgrade() else { return };
+            pop_to_origin(&nav, &origin);
+
+            let gone = id.clone();
+            let label = name.clone();
+            let rows = rows.clone();
+            let render = render.clone();
+            session
+                .browser
+                .clone()
+                .delete_playlist(&id, move |result| match result {
+                    Ok(()) => {
+                        rows.borrow_mut().retain(|other| other.id != gone);
+                        render();
+                        toast_info(format!("{label} deleted"));
+                    }
+                    // The row stays: the playlist is still there.
+                    Err(err) => toast_error(&label, &err),
+                });
+        },
+    );
+    nav.push(&page);
+}
+
+/// One playlist's tracks.
+///
+/// The only browse page whose rows change while it is on screen: removing an
+/// entry has to take its row with it. So it is filled through `fill_live`, and
+/// everything that outlives the initial fill - the row menu, the header's Play,
+/// a rebuilt row's own activation - reads the playlist out of one shared cell
+/// instead of a list captured at construction, which would describe the
+/// playlist as it was before the removal.
+///
+/// The list handle arrives through a slot that is filled *after* the page is,
+/// because the menu that re-renders the rows has to exist before there is a
+/// page to put it on. Same shape as the settings page's backdrop slot: only
+/// read later, from a callback that cannot run before the fill has returned.
+/// It is a `WeakLiveList`, not a `LiveList`, or the menu and the widgets that
+/// own it would keep each other alive past the pop.
+fn push_playlist(nav: &adw::NavigationView, session: &Session, playlist_id: &str, name: &str) {
+    let title = name.to_string();
+    let page = ListPage::pending(&title, "Tracks");
+    nav.push(&page);
+
+    let nav_weak = nav.downgrade();
+    let page_weak = page.downgrade();
+    let session = session.clone();
+    let playlist_id = playlist_id.to_string();
+    let query_id = playlist_id.clone();
+
+    session
+        .browser
+        .clone()
+        .playlist_tracks(&query_id, move |result| {
+            let Some(nav) = nav_weak.upgrade() else { return };
+            let Some(page) = page_weak.upgrade() else { return };
+            let loaded = match result {
+                Ok(items) => items,
+                Err(err) => {
+                    toast_error(&title, &err);
+                    return dismiss_pending(&nav, &page);
+                }
+            };
+
+            let items = Rc::new(RefCell::new(loaded.clone()));
+            // Weak, and the slot holds nothing but weak references, because this
+            // is reached from the row menu - which the page owns. See
+            // `WeakLiveList`.
+            let live: Rc<RefCell<Option<WeakLiveList>>> = Rc::new(RefCell::new(None));
+
+            let render: Rc<dyn Fn()> = {
+                let live = live.clone();
+                let items = items.clone();
+                let nav_weak = nav.downgrade();
+                let player = session.player.clone();
+                Rc::new(move || {
+                    let Some(nav) = nav_weak.upgrade() else { return };
+                    let Some(list) = live.borrow().as_ref().and_then(WeakLiveList::upgrade) else {
+                        return;
+                    };
+                    let current = items.borrow().clone();
+                    list.set_kind(&tracks(current.len()));
+                    list.replace(
+                        current,
+                        ListPage::track_context_subtitle,
+                        playlist_activate(&nav, &player, items.clone()),
+                    );
+                })
+            };
+
+            let menu = playlist_row_actions(
+                &nav,
+                &session,
+                &playlist_id,
+                &title,
+                items.clone(),
+                render.clone(),
+            );
+
+            let section = Section::new(
+                loaded.clone(),
+                ListPage::track_context_subtitle,
+                playlist_activate(&nav, &session.player, items.clone()),
+            )
+            .with_menu(menu);
+
+            // Listing order is what a playlist is for, so the header Play reads
+            // the current contents rather than shuffling them.
+            let player_all = session.player.clone();
+            let items_all = items.clone();
+            let nav_all = nav.downgrade();
+
+            let filled = ListPage::fill_live(
+                &page,
+                &title,
+                &tracks(loaded.len()),
+                section,
+                Some((
+                    "Play",
+                    Box::new(move || {
+                        let current = items_all.borrow().clone();
+                        if current.is_empty() {
+                            return;
+                        }
+                        player_all.send(Command::PlayItems {
+                            items: current,
+                            start: 0,
+                        });
+                        if let Some(nav) = nav_all.upgrade() {
+                            nav.pop_to_tag("now-playing");
+                        }
+                    }),
+                )),
+            );
+            // The strong handle is dropped here on purpose: the widgets it
+            // points at belong to the page, which is what should decide when
+            // they go.
+            *live.borrow_mut() = Some(filled.downgrade());
+        });
+}
+
+/// What a track row on a playlist page does: the app's usual track-row meaning
+/// (play this, shuffle the rest of the page's scope behind it), with the
+/// playlist as the scope.
+///
+/// The scope comes out of the shared cell rather than being handed in, so a row
+/// rebuilt after a removal shuffles what the playlist holds now.
+fn playlist_activate(
+    nav: &adw::NavigationView,
+    player: &PlayerHandle,
+    items: Rc<RefCell<Vec<Item>>>,
+) -> impl Fn(usize) + 'static {
+    let nav_weak = nav.downgrade();
+    let player = player.clone();
+    move |index| {
+        let scope = items.borrow().clone();
+        if index >= scope.len() {
+            return;
+        }
+        player.send(Command::PlayShuffled {
+            items: scope,
+            first: index,
+        });
+        if let Some(nav) = nav_weak.upgrade() {
+            nav.pop_to_tag("now-playing");
+        }
+    }
+}
+
+/// A playlist row's menu: the usual three, plus removing the entry.
+///
+/// Removal is last deliberately. The *first* entry is what Shift+Enter runs on
+/// a focused row (see `wire_arrow_keys`), and that must not be the destructive
+/// one.
+fn playlist_row_actions(
+    nav: &adw::NavigationView,
+    session: &Session,
+    playlist_id: &str,
+    playlist_name: &str,
+    items: Rc<RefCell<Vec<Item>>>,
+    render: Rc<dyn Fn()>,
+) -> Vec<RowAction> {
+    let resolve: Resolve = {
+        let items = items.clone();
+        Rc::new(
+            move |index: usize, done: Box<dyn FnOnce(Vec<Item>)>| {
+                let item = items.borrow().get(index).cloned();
+                if let Some(item) = item {
+                    done(vec![item]);
+                }
+            },
+        )
+    };
+    let mut actions = row_actions(nav, session, resolve);
+
+    let browser = session.browser.clone();
+    let playlist_id = playlist_id.to_string();
+    let playlist_name = playlist_name.to_string();
+    actions.push(RowAction::new("Remove from playlist", move |index| {
+        let row = items.borrow().get(index).cloned();
+        let Some(item) = row else {
+            // The menu resolves a row by its position in the `ListBox`, so this
+            // means the two have drifted apart. Said out loud rather than
+            // swallowed: an entry that quietly does nothing is indistinguishable
+            // from a broken one, which is the whole reason the enqueue entries
+            // toast as well.
+            let len = items.borrow().len();
+            tracing::warn!(index, len, "playlist row is not in the list it was drawn from");
+            toast_info("Could not find that track in the playlist".to_string());
+            return;
+        };
+        // Only `/Playlists/{id}/Items` sets this, which is where these rows came
+        // from - an entry without one cannot be addressed on the server at all.
+        let Some(entry) = item.playlist_item_id.clone() else {
+            toast_info("Cannot remove: the server did not identify this entry".to_string());
+            return;
+        };
+
+        let items = items.clone();
+        let render = render.clone();
+        let name = item.name.clone();
+        let playlist_name = playlist_name.clone();
+        browser
+            .clone()
+            .remove_from_playlist(&playlist_id, vec![entry.clone()], move |result| match result {
+                Ok(()) => {
+                    // Keyed on the entry id, not on the row index: the index
+                    // describes the list as it was drawn, so a second removal
+                    // fired before this one landed would take out a neighbour.
+                    // Same reasoning as `Command::Remove` carrying an id.
+                    items
+                        .borrow_mut()
+                        .retain(|other| other.playlist_item_id.as_deref() != Some(entry.as_str()));
+                    render();
+                    toast_info(format!("{name} removed from {playlist_name}"));
+                }
+                Err(err) => toast_error(&playlist_name, &err),
+            });
+    }));
+    actions
+}
+
+/// Where a picker returns to once a choice is made.
+///
+/// Recorded when the picker opens rather than counted off the top: popping a
+/// fixed number of pages is only right if nothing else moved the stack in
+/// between, and the create page is two deep.
+type Origin = Option<glib::WeakRef<adw::NavigationPage>>;
+
+fn pop_to_origin(nav: &adw::NavigationView, origin: &Origin) {
+    let Some(origin) = origin.as_ref().and_then(|page| page.upgrade()) else {
+        // Gone: the stack moved on under us, so there is nothing to return to
+        // and popping blind would take out whatever is there now.
+        tracing::warn!("playlist picker has no page to return to");
+        return;
+    };
+    let popped = nav.pop_to_page(&origin);
+    tracing::debug!(popped, title = %origin.title(), "picker returning");
+}
+
+/// Picks a playlist to add `to_add` to, with a row for making a new one.
+///
+/// The one row-menu entry that navigates, which the rest of the app's menus
+/// deliberately do not: choosing a target needs a list, and there are no dialogs
+/// anywhere here. It pops itself as soon as the choice is made, before the round
+/// trip that follows - same as a track row popping to now-playing ahead of its
+/// own fetch.
+pub(super) fn push_playlist_picker(
+    nav: &adw::NavigationView,
+    session: &Session,
+    to_add: Vec<Item>,
+) {
+    let origin: Origin = nav.visible_page().map(|page| page.downgrade());
+    let page = ListPage::pending("Add to playlist", "Playlists");
+    nav.push(&page);
+
+    let nav_weak = nav.downgrade();
+    let page_weak = page.downgrade();
+    let session = session.clone();
+
+    session.browser.clone().playlists(move |result| {
+        let Some(nav) = nav_weak.upgrade() else { return };
+        let Some(page) = page_weak.upgrade() else { return };
+        let playlists = match result {
+            Ok(items) => items,
+            Err(err) => {
+                toast_error("Playlists", &err);
+                return dismiss_pending(&nav, &page);
+            }
+        };
+
+        let new_section = {
+            let nav_new = nav.downgrade();
+            let session_new = session.clone();
+            let to_add = to_add.clone();
+            let origin = origin.clone();
+            Section::new(
+                vec![link_item("New playlist")],
+                |_| Some("Create one holding these tracks".to_string()),
+                move |_| {
+                    let Some(nav) = nav_new.upgrade() else { return };
+                    push_new_playlist(&nav, &session_new, to_add.clone(), origin.clone());
+                },
+            )
+        };
+
+        let nav_rows = nav.downgrade();
+        let session_rows = session.clone();
+        let rows = playlists.clone();
+        let list_section = Section::new(
+            playlists,
+            playlist_subtitle,
+            move |index| {
+                let Some(nav) = nav_rows.upgrade() else { return };
+                let Some(playlist) = rows.get(index) else {
+                    return;
+                };
+                let ids: Vec<String> = to_add.iter().map(|item| item.id.clone()).collect();
+                let count = ids.len();
+                let name = playlist.name.clone();
+                pop_to_origin(&nav, &origin);
+                session_rows.browser.clone().add_to_playlist(
+                    &playlist.id,
+                    ids,
+                    move |result| match result {
+                        Ok(()) => toast_info(format!("{} added to {name}", tracks(count))),
+                        Err(err) => toast_error(&name, &err),
+                    },
+                );
+            },
+        )
+        .with_heading("Playlists");
+
+        ListPage::fill_sections(
+            &page,
+            "Add to playlist",
+            "Playlists",
+            vec![new_section, list_section],
+            None,
+        );
+    });
+}
+
+/// Names a new playlist and creates it holding `to_add`.
+///
+/// One call rather than create-then-add: the tracks are known long before the
+/// name is, and a failed second request would leave an empty playlist behind.
+fn push_new_playlist(
+    nav: &adw::NavigationView,
+    session: &Session,
+    to_add: Vec<Item>,
+    origin: Origin,
+) {
+    let nav_weak = nav.downgrade();
+    let session = session.clone();
+    // The header's second line says what the new playlist will hold, which is
+    // the only thing about this page that its title does not.
+    let count = to_add.len();
+    let page = ListPage::entry_page(
+        "New playlist",
+        &tracks(count),
+        "Playlist name",
+        "Create",
+        move |name| {
+            let Some(nav) = nav_weak.upgrade() else { return };
+            let ids: Vec<String> = to_add.iter().map(|item| item.id.clone()).collect();
+            // Straight back to where the menu was opened, past the picker in
+            // between, without counting pages off the top.
+            pop_to_origin(&nav, &origin);
+
+            let label = name.clone();
+            session
+                .browser
+                .clone()
+                .create_playlist(name, ids, move |result| match result {
+                    Ok(_) => toast_info(format!("{label} created with {}", tracks(count))),
+                    Err(err) => toast_error(&label, &err),
+                });
+        },
+    );
+    nav.push(&page);
+}
+
 /// Album rows that navigate into their tracks - the same meaning an album row
 /// has on an artist page.
 fn album_section(albums: Vec<Item>, nav: &adw::NavigationView, session: &Session) -> Section {
     let nav_weak = nav.downgrade();
-    let menu = enqueue_actions(&session.player, resolve_albums(session, albums.clone()));
+    let menu = row_actions(nav, session, resolve_albums(session, albums.clone()));
     let session = session.clone();
     let rows = albums.clone();
     Section::new(albums, ListPage::album_subtitle, move |index| {
@@ -1036,7 +1657,7 @@ fn album_section(albums: Vec<Item>, nav: &adw::NavigationView, session: &Session
 /// the only list the row belongs to.
 fn track_section(tracks: Vec<Item>, nav: &adw::NavigationView, session: &Session) -> Section {
     let nav_weak = nav.downgrade();
-    let menu = enqueue_actions(&session.player, resolve_tracks(tracks.clone()));
+    let menu = row_actions(nav, session, resolve_tracks(tracks.clone()));
     let player = session.player.clone();
     let rows = tracks.clone();
     Section::new(tracks, ListPage::track_context_subtitle, move |index| {
@@ -1054,7 +1675,7 @@ fn track_section(tracks: Vec<Item>, nav: &adw::NavigationView, session: &Session
 /// The default Library content: every artist, activating into their albums.
 fn artist_section(artists: Vec<Item>, nav: &adw::NavigationView, session: &Session) -> Section {
     let nav_weak = nav.downgrade();
-    let menu = enqueue_actions(&session.player, resolve_artists(session, artists.clone()));
+    let menu = row_actions(nav, session, resolve_artists(session, artists.clone()));
     let session = session.clone();
     let rows = artists.clone();
     Section::new(artists, |_| None, move |index| {
@@ -1074,7 +1695,7 @@ fn artist_section(artists: Vec<Item>, nav: &adw::NavigationView, session: &Sessi
 /// album, or failing that its artist, or failing that a fresh random queue.
 fn search_section(items: Vec<Item>, nav: &adw::NavigationView, session: &Session) -> Section {
     let nav_weak = nav.downgrade();
-    let menu = enqueue_actions(&session.player, resolve_search(session, items.clone()));
+    let menu = row_actions(nav, session, resolve_search(session, items.clone()));
     let session = session.clone();
     let rows = items.clone();
     Section::new(items, ListPage::search_subtitle, move |index| {
@@ -1175,7 +1796,7 @@ fn push_albums(nav: &adw::NavigationView, session: &Session, artist_id: &str, ar
             let session_rows = session.clone();
             let album_items = albums.clone();
             let albums_menu =
-                enqueue_actions(&session.player, resolve_albums(&session, albums.clone()));
+                row_actions(&nav, &session, resolve_albums(&session, albums.clone()));
             let mut albums_section = Section::new(albums, ListPage::album_subtitle, move |index| {
                 let Some(nav) = nav_for_rows.upgrade() else {
                     return;
@@ -1197,7 +1818,7 @@ fn push_albums(nav: &adw::NavigationView, session: &Session, artist_id: &str, ar
                 let player = session.player.clone();
                 let nav_loose = nav.downgrade();
                 let shown = loose.clone();
-                let loose_menu = enqueue_actions(&session.player, resolve_tracks(loose.clone()));
+                let loose_menu = row_actions(&nav, &session, resolve_tracks(loose.clone()));
                 sections.push(
                     Section::new(loose, ListPage::loose_track_subtitle, move |index| {
                         // The row's index is into the listed tracks; the queue is
@@ -1261,7 +1882,7 @@ fn push_tracks(nav: &adw::NavigationView, session: &Session, album_id: &str, alb
             let all_tracks = items.clone();
             let nav_all = nav.downgrade();
 
-            let menu = enqueue_actions(&session.player, resolve_tracks(items.clone()));
+            let menu = row_actions(&nav, &session, resolve_tracks(items.clone()));
             let section = Section::new(items, ListPage::track_subtitle, move |index| {
                 player_rows.send(Command::PlayShuffled {
                     items: tracks.clone(),
@@ -1395,6 +2016,24 @@ impl Toaster {
             .margin_end(12)
             .margin_bottom(12)
             .reveal_child(false)
+            // Load-bearing, and the reason the Library and Queue buttons went
+            // dead to the mouse while still answering `l` and `q`.
+            //
+            // A Crossfade revealer animates opacity *without resizing*, so it
+            // keeps the banner's full natural allocation even while hidden -
+            // and that size never goes back to zero, because the label keeps
+            // the last message's text forever. The result is an invisible
+            // rectangle parked over the bottom centre of the popup, which is
+            // exactly where those two buttons are (Settings sits far enough
+            // left to stick out, and the transport row is above it). GTK's hit
+            // testing picked the revealer and the click went nowhere; the
+            // keyboard was unaffected because it never goes through picking.
+            //
+            // The banner has nothing to click, so it should never be a pointer
+            // target at all. This was always true - it only became obvious when
+            // playlists made toasts a normal part of using the app rather than
+            // something that showed up when playback broke.
+            .can_target(false)
             .build();
         revealer.set_child(Some(&banner));
 

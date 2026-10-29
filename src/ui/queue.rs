@@ -21,6 +21,7 @@ use crate::player::{Command, Event, PlayerHandle};
 
 use super::browse::{ListPage, LiveList, RowAction};
 use super::nowplaying::format_time;
+use super::popup::push_playlist_picker;
 use super::{bridge_events, on_runtime, Session};
 
 pub fn push(nav: &adw::NavigationView, session: &Session) {
@@ -42,8 +43,8 @@ pub fn push(nav: &adw::NavigationView, session: &Session) {
             // Shared with the row menu, which must act on the queue as it is
             // now, not as it was when the page was built: `LiveList::replace`
             // swaps the rows but leaves the menu (it belongs to the list, not to
-            // a row), so a captured id list would go stale on the first refresh.
-            let ids = Rc::new(RefCell::new(ids_of(&snapshot.items)));
+            // a row), so a captured list would go stale on the first refresh.
+            let items = Rc::new(RefCell::new(snapshot.items.clone()));
 
             let (page, live) = ListPage::build_live(
                 "Queue",
@@ -51,11 +52,11 @@ pub fn push(nav: &adw::NavigationView, session: &Session) {
                 subtitle_fn(current),
                 snapshot.items.clone(),
                 activate_fn(&nav, session.player.clone(), snapshot.items),
-                remove_actions(session.player.clone(), ids.clone()),
+                row_actions(&nav, &session, items.clone()),
                 snapshot.cursor,
             );
             nav.push(&page);
-            follow_player(&page, &nav, &session, live, ids);
+            follow_player(&page, &nav, &session, live, items);
         },
     );
 }
@@ -71,7 +72,7 @@ fn follow_player(
     nav: &adw::NavigationView,
     session: &Session,
     live: LiveList,
-    ids: Rc<RefCell<Vec<String>>>,
+    items: Rc<RefCell<Vec<Item>>>,
 ) {
     let events = bridge_events(&session.browser.runtime(), &session.player);
     let page_weak = page.downgrade();
@@ -92,7 +93,7 @@ fn follow_player(
             if page_weak.upgrade().is_none() {
                 break;
             }
-            refresh(&session, nav_weak.clone(), live.clone(), ids.clone());
+            refresh(&session, nav_weak.clone(), live.clone(), items.clone());
         }
     });
 }
@@ -106,7 +107,7 @@ fn refresh(
     session: &Session,
     nav_weak: glib::WeakRef<adw::NavigationView>,
     live: Rc<LiveList>,
-    ids: Rc<RefCell<Vec<String>>>,
+    items: Rc<RefCell<Vec<Item>>>,
 ) {
     let player = session.player.clone();
     let session = session.clone();
@@ -118,10 +119,11 @@ fn refresh(
             let Some(nav) = nav_weak.upgrade() else { return };
 
             let current = current_id(&snapshot.items, snapshot.cursor);
-            let new_ids = ids_of(&snapshot.items);
-            // Bound on its own line: keeping the borrow alive into the else
-            // branch would collide with the borrow_mut there.
-            let same_queue = *ids.borrow() == new_ids;
+            // Compared by id rather than by item: `Item` has no `PartialEq`, and
+            // the ids are what "the same queue in the same order" means here.
+            // Bound on its own line, because keeping the borrow alive into the
+            // branch below would collide with the borrow_mut there.
+            let same_queue = ids_of(items.borrow().as_slice()) == ids_of(&snapshot.items);
 
             if same_queue {
                 // Only the marker moved, so the rows stay and keep their focus.
@@ -129,7 +131,7 @@ fn refresh(
                 return;
             }
 
-            *ids.borrow_mut() = new_ids;
+            *items.borrow_mut() = snapshot.items.clone();
             live.set_kind(&kind_label(snapshot.items.len()));
             // Row activation closures capture their index, so a changed queue
             // needs new ones - the old index would play the wrong track.
@@ -180,20 +182,55 @@ fn subtitle_fn(current: Option<String>) -> impl Fn(&Item) -> Option<String> {
     }
 }
 
-/// The queue page's row menu: one entry, which Shift+Enter therefore also runs.
+/// The queue page's row menu.
 ///
-/// The id goes along with the index so the player can tell a stale removal from
-/// a real one - `ids` is the list this page last rendered, and the queue may have
-/// moved on since. The player refuses to remove the track that is playing (and
-/// one already handed to the sink for a gapless transition), which surfaces as a
-/// toast rather than being silently ignored.
-fn remove_actions(player: PlayerHandle, ids: Rc<RefCell<Vec<String>>>) -> Vec<RowAction> {
-    vec![RowAction::new("Remove from queue", move |index| {
-        let Some(id) = ids.borrow().get(index).cloned() else {
-            return;
-        };
-        player.send(Command::Remove { index, id });
-    })]
+/// "Remove from queue" stays first, so Shift+Enter on a focused row keeps
+/// meaning what it always has here. That makes this the one page where the
+/// keyboard reaches a destructive entry, which is deliberate: on the queue,
+/// removing is the thing a row menu is *for*, and the removal is one the player
+/// can refuse and does not touch the library.
+///
+/// Both entries read the queue out of `items`, the list this page last rendered,
+/// rather than capturing one: `LiveList::replace` swaps the rows but leaves the
+/// menu alone, so anything captured here would go stale on the first refresh.
+///
+/// The removal sends the id along with the index so the player can tell a stale
+/// removal from a real one - the queue may have moved on since this page drew
+/// it. The player refuses to remove the track that is playing (and one already
+/// handed to the sink for a gapless transition), which surfaces as a toast
+/// rather than being silently ignored.
+fn row_actions(
+    nav: &adw::NavigationView,
+    session: &Session,
+    items: Rc<RefCell<Vec<Item>>>,
+) -> Vec<RowAction> {
+    let remove = {
+        let player = session.player.clone();
+        let items = items.clone();
+        RowAction::new("Remove from queue", move |index| {
+            let Some(id) = items.borrow().get(index).map(|item| item.id.clone()) else {
+                return;
+            };
+            player.send(Command::Remove { index, id });
+        })
+    };
+
+    // The queue is as good a place to build a playlist from as any library page,
+    // and the rows here are already whole tracks, so there is nothing to resolve
+    // first - unlike an album or artist row, which costs a round trip.
+    let add = {
+        let nav_weak = nav.downgrade();
+        let session = session.clone();
+        RowAction::new("Add to playlist", move |index| {
+            let Some(item) = items.borrow().get(index).cloned() else {
+                return;
+            };
+            let Some(nav) = nav_weak.upgrade() else { return };
+            push_playlist_picker(&nav, &session, vec![item]);
+        })
+    };
+
+    vec![remove, add]
 }
 
 /// Activating a row plays the queue from there - the same rule as everywhere
