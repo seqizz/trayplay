@@ -7,5 +7,8 @@
   },
   "0.6.0": {
     "x86_64-linux": "sha256-9xizsBNry+fQHetsRZbmqPVMBIRWQbHhix6nHQZO/fg="
+  },
+  "0.7.0": {
+    "x86_64-linux": "sha256-zochjdDj81/ZS0l44oaF1LdW7Q8n0yDYE/5l0uGg/Rk="
   }
 }
