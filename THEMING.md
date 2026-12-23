@@ -5,6 +5,12 @@ CSS only. `data/default.css` is compiled into the binary and loaded at
 `USER` priority, so you only need to state what you want to change. The file is
 watched and reapplied without restarting.
 
+One exception to "your file wins": the **Show through** slider on the settings page.
+Once it has been moved, it sets `background-color` on `#trayplay-popup` (and on
+`#trayplay-popup.light`) and `opacity` on `#trayplay-art` from a provider one step above
+`USER`, so it overrides those three declarations in `theme.css`. Its Reset button removes
+the rules and hands them back to your file. Nothing else is affected.
+
 Selectors are a stability contract - renames are treated as breaking changes.
 
 ## Selectors
@@ -40,6 +46,8 @@ Selectors are a stability contract - renames are treated as breaking changes.
 | `#trayplay-settings-page` | settings page body |
 | `#trayplay-dark-switch` / `#trayplay-motion-switch` / `#trayplay-autohide-switch` | its three switches |
 | `#trayplay-cache-row` | the cache-limit spin row |
+| `#trayplay-setting-hint` | popover carrying a settings row's explanation while the row has keyboard focus (the pointer gets a plain tooltip) |
+| `#trayplay-tint-row` | the "Show through" slider row (window tint) |
 | `#trayplay-list` | list box on artist/album/track pages |
 | `#trayplay-section` | section heading ("Albums", "Other tracks") |
 | `#trayplay-filter` / `#trayplay-filter-entry` | type-to-filter bar on list pages |

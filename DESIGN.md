@@ -292,6 +292,14 @@ Dark mode starts out matching the desktop, because nothing is stored until you t
 Flipping it forces the choice from then on, so a night-light schedule cannot flip the
 popup back. Delete the key to follow the desktop again.
 
+Window tint ("Show through" in Settings) is the one appearance value with a slider, because how see-through the popup
+should be depends on the wallpaper and the compositor's blur, and that is tuned by eye
+rather than written down once. The cover art's opacity follows it (1.4 times the tint,
+capped at fully opaque), so a faint window does not carry a solid cover. The light palette
+gets proportionally less tint than the dark one, as it does in the built-in theme. A moved
+slider overrides `theme.css` for those values, since a slider that a stylesheet silently
+defeats would look broken; Reset gives them back.
+
 ## Icons and fonts
 
 Icons live in `data/icons/scalable/actions/`, renamed to `trayplay-*-symbolic` so they

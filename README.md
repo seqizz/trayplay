@@ -150,6 +150,7 @@ color_scheme       = "dark"    # light|dark; absent means follow the desktop
 reduce_motion      = false
 hide_on_focus_loss = false     # absent means take config.toml's value
 cache_max_mb       = 500       # absent means take config.toml's value
+window_tint        = 0.55      # popup background alpha; absent means the theme decides
 repeat             = "off"     # off|all|one
 ```
 

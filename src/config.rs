@@ -187,6 +187,10 @@ pub struct Settings {
     /// `cache_max_mb`, so a value set there still means something until the
     /// settings page is touched - same arrangement as `hide_on_focus_loss`.
     pub cache_max_mb: Option<u64>,
+    /// Alpha of the popup's background tint, on the dark palette's scale; the
+    /// light palette and the cover art opacity are derived from it
+    /// (`theme::set_window_tint`). None leaves the stylesheets in charge.
+    pub window_tint: Option<f64>,
     /// Survives a restart alongside the queue itself: coming back to a resumed
     /// queue with repeat silently switched off would be a surprise.
     ///
