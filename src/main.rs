@@ -31,6 +31,9 @@ use crate::ui::Popup;
 
 const APP_ID: &str = "dev.trayplay.Trayplay";
 
+/// How long exit waits for the player to write its state.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -131,6 +134,22 @@ fn main() -> Result<()> {
     let _hold = app.hold();
 
     app.run_with_args::<&str>(&[]);
+
+    // Quitting sends the player its shutdown and returns straight away, while
+    // the actor still has the queue and position to write. Dropping the runtime
+    // below would cut that off, so it gets a moment to finish; bounded, because
+    // a main loop that ended without a shutdown leaves an actor that never
+    // stops.
+    if let Some(session) = state.session() {
+        // Built inside the runtime: a timeout registers with its timer when it
+        // is created.
+        let stopped = rt.block_on(async {
+            tokio::time::timeout(SHUTDOWN_GRACE, session.player.stopped()).await
+        });
+        if stopped.is_err() {
+            tracing::debug!("player still running at exit, state may not be saved");
+        }
+    }
 
     // Keeping these alive until after the main loop returns: dropping the
     // backend unregisters the tray item / closes the XEmbed window, dropping

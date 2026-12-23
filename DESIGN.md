@@ -167,8 +167,10 @@ hand-over happens in the last few seconds of a track, so this is rare.
 The restored queue holds whole tracks rather than references, so it works with the server
 down, and it is kept as a window around the cursor rather than truncated from the front:
 the future of a long queue (including anything you enqueued by hand, which lands at the
-end) is the part worth keeping. Playback position is not restored, a restored track starts
-from zero.
+end) is the part worth keeping. Playback position is restored after a clean quit
+(Ctrl+Q, the tray's Quit): Play picks the track up where it was. A session that ended any
+other way (a crash, a kill, a logout) starts its track from zero, and so does a track that
+was within its first 5 or last 10 seconds.
 
 ### Downloading, not streaming
 

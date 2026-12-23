@@ -59,6 +59,14 @@ const REFILL_BACKOFF: Duration = Duration::from_secs(30);
 /// out on purpose, so the two would drift apart the moment either was tuned.
 const INSTANT_MIX_TRACKS: u32 = 100;
 
+/// A track this close to its start is not worth resuming: starting it over
+/// costs the listener nothing, and resuming goes through a seek.
+const RESUME_MIN: Duration = Duration::from_secs(5);
+
+/// A track this close to its end is started over on the next launch. Resuming
+/// there would play a few seconds of an ending and move on.
+const RESUME_END_GUARD: Duration = Duration::from_secs(10);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum State {
     #[default]
@@ -230,6 +238,12 @@ impl PlayerHandle {
         self.events.subscribe()
     }
 
+    /// Resolves once the actor has finished, which after `Command::Shutdown`
+    /// means its final state write is on disk.
+    pub async fn stopped(&self) {
+        self.tx.closed().await;
+    }
+
     /// None when the command could not be queued or the actor went away.
     ///
     /// The actor answers this in command order, so a snapshot requested while a
@@ -262,6 +276,14 @@ pub struct Player {
     /// random queue, without changing what Play does after a queue has simply
     /// run out (also Stopped, also a non-empty queue, but not resumable).
     resume_pending: bool,
+    /// Where the restored session's track was left, with its id. Held until
+    /// Play resumes that track; starting anything else discards it.
+    resume_position: Option<(String, Duration)>,
+    /// A resume in flight: the track has been handed to the sink, paused, and
+    /// the tick loop seeks to this position once the sink has loaded it. Kept
+    /// apart from `resume_position` because the seek strategy depends on what
+    /// the sink reports about the source, which it cannot do before loading it.
+    resume_seek: Option<Duration>,
     /// Id of the track whose download has been started ahead of time. Separate
     /// from `queued_next` because warming and queueing happen on different
     /// ticks: the file has to finish downloading before the decoder sees it.
@@ -296,6 +318,8 @@ impl Player {
             random_batch,
             prefetch,
             resume_pending: false,
+            resume_position: None,
+            resume_seek: None,
             queued_next: None,
             warming: None,
             refill_after: None,
@@ -318,6 +342,10 @@ impl Player {
                 cmd = rx.recv() => {
                     let Some(cmd) = cmd else { break };
                     if matches!(cmd, Command::Shutdown) {
+                        // The one write that records a position, and it has to
+                        // come before the stop: the sink's position is gone
+                        // once it has been cleared.
+                        self.persist_at(self.resume_point());
                         self.sink.stop();
                         break;
                     }
@@ -490,14 +518,22 @@ impl Player {
                 if !self.queue.is_empty() {
                     return Ok(());
                 }
-                if let Some((items, cursor, mode)) = persist::load() {
-                    let count = items.len();
-                    self.queue.replace(items, cursor, mode);
+                if let Some(restored) = persist::load() {
+                    let count = restored.items.len();
+                    let (cursor, mode) = (restored.cursor, restored.mode);
+                    self.queue.replace(restored.items, cursor, mode);
                     self.resume_pending = true;
+                    let current = self.queue.current().map(|item| item.id.clone());
+                    self.resume_position = current.zip(restored.position);
                     tracing::info!(count, cursor, ?mode, "restored queue from previous session");
                     // Shows the track in now-playing, the tray tooltip and
                     // MPRIS metadata without touching the audio device.
                     self.emit(Event::TrackChanged(self.queue.current().cloned()));
+                    // After the track, which resets the seek bar: the bar then
+                    // shows where Play will pick up.
+                    if let Some((_, pos)) = &self.resume_position {
+                        self.emit(Event::Position(*pos));
+                    }
                 }
             }
             Command::Snapshot(reply) => {
@@ -530,6 +566,24 @@ impl Player {
         }
 
         if self.state != State::Playing {
+            return Ok(());
+        }
+
+        // A resumed track sits paused in the sink until it can be positioned.
+        // Nothing below applies to it yet, least of all reporting the sink's
+        // position, which is still the start of the track.
+        if let Some(pos) = self.resume_seek {
+            if !self.sink.is_loaded() {
+                return Ok(());
+            }
+            self.resume_seek = None;
+            if let Err(err) = self.seek(pos).await {
+                // The track is playable either way, just from its start.
+                tracing::warn!(%err, "cannot resume at the saved position");
+            }
+            // A seek that went through has started playback already; this is
+            // for the one that was refused and left the source paused.
+            self.sink.resume();
             return Ok(());
         }
 
@@ -649,19 +703,65 @@ impl Player {
     /// happens once a queue has played itself out.
     async fn resume_or_random(&mut self) -> Result<()> {
         if self.resume_pending && !self.queue.is_empty() {
-            return self.start_current().await;
+            let resume = self.resume_position.take();
+            self.start_current().await?;
+            let Some((id, pos)) = resume else {
+                return Ok(());
+            };
+            if !self.queue.current().is_some_and(|item| item.id == id) {
+                return Ok(());
+            }
+            if self.state == State::Playing {
+                // Paused straight behind the play, so the start of the track
+                // is not heard while the sink loads it; `tick` seeks and
+                // resumes.
+                self.sink.pause();
+                self.resume_seek = Some(pos);
+            } else {
+                // The start failed and left the cursor where it was, so the
+                // next Play retries this track and should land in the same
+                // place.
+                self.resume_position = Some((id, pos));
+            }
+            return Ok(());
         }
         self.play_random().await
     }
 
     /// Records the queue for the next launch.
     ///
+    /// Carries the restored position along while nothing has played from it
+    /// yet, so a queue change in a session that is never played does not cost
+    /// the place the previous one left off.
+    fn persist(&self) {
+        self.persist_at(self.resume_position.clone());
+    }
+
     /// Failures are logged and dropped: not being able to write the state file
     /// is no reason to interrupt playback.
-    fn persist(&self) {
-        if let Err(err) = persist::save(&self.queue) {
+    fn persist_at(&self, position: Option<(String, Duration)>) {
+        if let Err(err) = persist::save(&self.queue, position.as_ref()) {
             tracing::warn!(%err, "cannot save queue state");
         }
+    }
+
+    /// Where the next launch should pick the current track up, if anywhere.
+    fn resume_point(&self) -> Option<(String, Duration)> {
+        let item = self.queue.current()?;
+        let pos = match (self.resume_seek, self.state) {
+            // Still waiting to be applied; the sink reports the track's start.
+            (Some(pos), _) => pos,
+            // Nothing has played, so whatever was restored still stands.
+            (None, State::Stopped) => return self.resume_position.clone(),
+            (None, _) => self.sink.position(),
+        };
+        if pos < RESUME_MIN {
+            return None;
+        }
+        if item.duration().is_some_and(|total| pos + RESUME_END_GUARD >= total) {
+            return None;
+        }
+        Some((item.id.clone(), pos))
     }
 
     /// Starts a fresh random queue.
@@ -891,6 +991,12 @@ impl Player {
     /// Repeat-all on a queue whose tracks have all gone would otherwise walk in a
     /// circle forever, dropping and re-trying.
     async fn start_current(&mut self) -> Result<()> {
+        // A saved position belongs to one resume of one track. The caller that
+        // performs that resume takes it out first; for every other start it is
+        // stale.
+        self.resume_position = None;
+        self.resume_seek = None;
+
         for _ in 0..MAX_MISSING_SKIPS {
             let Some(item) = self.queue.current().cloned() else {
                 self.set_state(State::Stopped);

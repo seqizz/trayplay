@@ -10,6 +10,7 @@
 //! `config.toml`, which is hand-edited.
 
 use std::fs;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -37,6 +38,29 @@ struct Saved {
     items: Vec<Item>,
     cursor: usize,
     mode: Mode,
+    /// Where the current track was when the player shut down. Absent in every
+    /// write but that one, so a session that ends any other way resumes its
+    /// track from the start.
+    #[serde(default)]
+    position: Option<SavedPosition>,
+}
+
+/// Carries the track id as well as the time, so a position can never be
+/// applied to a different track than the one it was measured on.
+#[derive(Debug, Serialize, Deserialize)]
+struct SavedPosition {
+    id: String,
+    secs: f64,
+}
+
+/// A previous session, as read back by [`load`].
+pub struct Restored {
+    pub items: Vec<Item>,
+    pub cursor: usize,
+    pub mode: Mode,
+    /// Where to pick the track under the cursor up, when the last session
+    /// recorded that.
+    pub position: Option<Duration>,
 }
 
 /// Writes the queue out, atomically.
@@ -48,7 +72,7 @@ struct Saved {
 /// Deliberately synchronous even though the caller is the async player actor:
 /// this is a few hundred KB at most, once per track, and `tokio::spawn`ing it
 /// would let two writes race and land out of order.
-pub fn save(queue: &Queue) -> Result<()> {
+pub fn save(queue: &Queue, position: Option<&(String, Duration)>) -> Result<()> {
     let path = queue_state_path()?;
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -74,6 +98,10 @@ pub fn save(queue: &Queue) -> Result<()> {
         items: items[start..end].to_vec(),
         cursor: cursor.saturating_sub(start),
         mode: queue.mode,
+        position: position.map(|(id, pos)| SavedPosition {
+            id: id.clone(),
+            secs: pos.as_secs_f64(),
+        }),
     };
 
     let raw = serde_json::to_vec(&saved).context("serialising queue")?;
@@ -87,13 +115,22 @@ pub fn save(queue: &Queue) -> Result<()> {
 /// Never an error, for the same reason `Settings::load` is not: a corrupt or
 /// stale state file must not stop the player from starting. The worst case is
 /// starting with an empty queue, which is what happens on a fresh install.
-pub fn load() -> Option<(Vec<Item>, usize, Mode)> {
+pub fn load() -> Option<Restored> {
     let path = queue_state_path().ok()?;
     let raw = fs::read(&path).ok()?;
     match serde_json::from_slice::<Saved>(&raw) {
         Ok(saved) if !saved.items.is_empty() => {
             let cursor = saved.cursor.min(saved.items.len() - 1);
-            Some((saved.items, cursor, saved.mode))
+            let position = saved
+                .position
+                .filter(|position| position.id == saved.items[cursor].id)
+                .and_then(|position| Duration::try_from_secs_f64(position.secs).ok());
+            Some(Restored {
+                items: saved.items,
+                cursor,
+                mode: saved.mode,
+                position,
+            })
         }
         Ok(_) => None,
         Err(err) => {

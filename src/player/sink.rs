@@ -51,6 +51,11 @@ pub trait AudioSink: Send {
     /// Playback position within the current track.
     fn position(&self) -> Duration;
 
+    /// True once the sink holds a source, i.e. once a `play` has actually been
+    /// carried out rather than merely requested. [`AudioSink::is_seekable`]
+    /// describes the previous track until then.
+    fn is_loaded(&self) -> bool;
+
     /// Whether the current track can be positioned by the demuxer. False for
     /// streams with no frame count (a CBR mp3 without a Xing tag, or a streamed
     /// transcode); the caller falls back to [`AudioSink::play_at`].

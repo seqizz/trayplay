@@ -171,6 +171,10 @@ impl AudioSink for RodioSink {
         Duration::from_millis(self.shared.position_ms.load(Ordering::Relaxed))
     }
 
+    fn is_loaded(&self) -> bool {
+        self.shared.queued.load(Ordering::Relaxed) > 0
+    }
+
     fn is_seekable(&self) -> bool {
         self.shared.seekable.load(Ordering::Relaxed)
     }
